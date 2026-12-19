@@ -1,0 +1,7 @@
+name = "Topper Trainer"
+version = "0.1.0"
+author = "oakboat (original trainer); PengVIn port by d1ll"
+description = "In-game trainer: invincibility, noclip, vehicles, time and weather, teleports and more. F9 opens the menu."
+abi = "1.4"
+library = "libtopper_trainer.so"
+enabled = false

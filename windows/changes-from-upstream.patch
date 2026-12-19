@@ -1,0 +1,889 @@
+diff --git i/CMakeLists.txt w/CMakeLists.txt
+index 3a67c56..6fea85a 100644
+--- i/CMakeLists.txt
++++ w/CMakeLists.txt
+@@ -77,7 +77,7 @@ target_link_libraries(gta6master_app PRIVATE comctl32 gta6master_i18n)
+ add_executable(gta6master_cli src/loader.cpp)
+ set_target_properties(gta6master_cli PROPERTIES OUTPUT_NAME gta6master-cli)
+ add_library(gta6master_module SHARED src/app.cpp src/native_invoker.cpp src/game_features.cpp src/logger.cpp src/lua_scripts.cpp
+-    src/process_memory.cpp src/saved_locations.cpp src/world_features.cpp src/trainer_features.cpp src/player_progress.cpp
++    src/process_memory.cpp src/saved_locations.cpp src/world_features.cpp src/trainer_features.cpp src/player_progress.cpp src/bank_cash.cpp
+     src/first_person.cpp
+     src/vehicle_spawn.cpp src/gamepad.cpp src/settings.cpp src/extra_features.cpp src/menu_ui.cpp src/alloc_guard.cpp src/input_tuning.cpp src/bench.cpp
+     "${imgui_SOURCE_DIR}/imgui.cpp"
+diff --git i/src/app.cpp w/src/app.cpp
+index 2bbab39..82a7d92 100644
+--- i/src/app.cpp
++++ w/src/app.cpp
+@@ -919,11 +919,14 @@ private:
+             const auto value = std::strtoll(cash_text_, nullptr, 10);
+             if (value >= 0 && value <= 999999999999LL) cash_amount_ = value;
+         }
+-        if (list.action("player.set_cash", label(Text::SetCash), money(cash_amount_), game_features::cash_available()))
++        if (list.action("player.set_cash", label(Text::SetCash), money(std::min<std::int64_t>(cash_amount_, player_progress::wallet_cap)), game_features::cash_available()))
+             game_features::set_cash(cash_amount_);
+-        if (list.action("player.add_cash", label(Text::AddCash), money(std::min<std::int64_t>(cash_amount_, 10000000)),
++        if (list.action("player.add_cash", label(Text::AddCash), money(std::min<std::int64_t>(cash_amount_, player_progress::wallet_cap)),
+                 player_progress::cash_transactions_available() && !player_progress::cash_busy() && cash_amount_ > 0))
+-            player_progress::add_cash(std::min<std::int64_t>(cash_amount_, 10000000));
++            player_progress::add_cash(std::min<std::int64_t>(cash_amount_, player_progress::wallet_cap));
++        if (list.action("player.add_buckme", label(Text::AddBuckMe), money(std::min<std::int64_t>(cash_amount_, 999999999)),
++                player_progress::bank_available() && !player_progress::cash_busy() && cash_amount_ > 0))
++            player_progress::add_bank(std::min<std::int64_t>(cash_amount_, 999999999));
+     }
+ 
+     const char* money(std::int64_t value) {
+diff --git i/src/bank_cash.cpp w/src/bank_cash.cpp
+new file mode 100644
+index 0000000..9a76220
+--- /dev/null
++++ w/src/bank_cash.cpp
+@@ -0,0 +1,213 @@
++// How to pay a character's inventory through the game's own transaction code, and where each function is in the title
++// 1.0.2.1, was worked out by other trainers and is used here with their credit:
++//   Kerosene (ACDevkit and contributors, MIT): the wallet and BuckMe code this file follows, including the byte checks;
++//   KillianG/gta6-mod-sdk and VISE (MIT): the inventory walk and the item and bucket hashes;
++//   realKarasu's and Storm's BuckMe work in Kerosene: the slot search and the change records.
++// Nothing here runs until a menu row calls it, and every call into the title is under PV_TRY and preceded by a check
++// that the code is the code these addresses were taken from.
++#include "bank_cash.hpp"
++
++#include "native_invoker.hpp"
++#include "process_memory.hpp"
++#if defined(__linux__)
++#include "pv_guard.hpp"          // PengVIn: a CPU fault in a guarded block is caught by PV_TRY
++#define BC_TRY PV_TRY
++#define BC_CATCH else
++#else
++#include <windows.h>             // Windows (larp, vodka): structured exception handling
++#define BC_TRY __try
++#define BC_CATCH __except(EXCEPTION_EXECUTE_HANDLER)
++#endif
++
++#include <cstddef>
++#include <cstring>
++
++namespace bank_cash {
++namespace {
++constexpr std::uint32_t kImageSize = 0x0B06D000u;
++constexpr std::uint32_t kBuild = 0x6AF783D4u;       // PE timestamp of title 1.0.2.1
++constexpr std::uint32_t kMoneyItem = 0x7C407083u;   // joaat("currency_cash")
++constexpr std::uint32_t kBankBucket = 0x545AA73Au;  // the bank's currency definition (0xA1768710 is the stash)
++constexpr std::uint32_t kPayReason = 0xBC9403C8u;   // the reason the game files a cash credit under
++constexpr std::uint64_t kInfoRva = 0x0AB56E38, kPedHandleOff = 0x9C, kEntityFromHandleRva = 0x050AB0D0;
++constexpr std::uint64_t kBankRva = 0x00B7C910, kStashRva = 0x00B7C990, kCashRva = 0x00B7C9E0, kTotalRva = 0x00B7CA30;
++constexpr std::uint64_t kHudRva = 0x00B7CA60;
++constexpr std::uint64_t kReadyRva = 0x00129270, kCurrencyDefRva = 0x03338D40, kNoTransactionRva = 0x0AB3CD80;
++constexpr std::uint64_t kQueryOff = 0x198;
++constexpr std::uint64_t kNewTransactionRva = 0x02EC2410, kFindSlotsRva = 0x008F8C70, kMakeChangeRva = 0x02EBA520;
++constexpr std::uint64_t kAddChangeRva = 0x015A4F20, kFreeChangeRva = 0x00BFE920, kCommitRva = 0x00DAABA0;
++constexpr std::uint64_t kFreeRva = 0x04D9C130, kNoItemIdRva = 0x0ABB6900, kTxChangesOff = 0x16C;
++constexpr std::uint32_t kSlotSize = 0x38;
++
++struct Sig { std::uint32_t rva; std::uint8_t bytes[12]; };
++constexpr Sig kSigs[] = {
++    {std::uint32_t(kHudRva), {0x48, 0x83, 0xEC, 0x48, 0x48, 0x8D, 0x44, 0x24, 0x40, 0x4C, 0x8D, 0x5C}},
++    {std::uint32_t(kBankRva), {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0x1D, 0xA5, 0xFD, 0x09, 0x48}},
++    {std::uint32_t(kStashRva), {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0x9D, 0xA4, 0xFD, 0x09, 0x48}},
++    {std::uint32_t(kCashRva), {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0x4D, 0xA4, 0xFD, 0x09, 0x48}},
++    {std::uint32_t(kTotalRva), {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0xFD, 0xA3, 0xFD, 0x09, 0x48}},
++    {std::uint32_t(kReadyRva), {0x48, 0x89, 0xD0, 0x48, 0x85, 0xD2, 0x74, 0x0A, 0x89, 0xCA, 0x48, 0x89}},
++    {std::uint32_t(kCurrencyDefRva), {0x56, 0x48, 0x8B, 0x05, 0x58, 0xE8, 0x87, 0x07, 0x48, 0x85, 0xC0, 0x74}},
++    {std::uint32_t(kEntityFromHandleRva), {0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0}},
++    {std::uint32_t(kNewTransactionRva), {0x48, 0x83, 0xEC, 0x28, 0x89, 0xD0, 0x48, 0x8D, 0x54, 0x24, 0x27, 0x44}},
++    {std::uint32_t(kFindSlotsRva), {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81}},
++    {std::uint32_t(kMakeChangeRva), {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x48}},
++    {std::uint32_t(kAddChangeRva), {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x18, 0x02, 0x00, 0x00}},
++    {std::uint32_t(kFreeChangeRva), {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48}},
++    {std::uint32_t(kCommitRva), {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xD6, 0x49, 0x8B}},
++    {std::uint32_t(kFreeRva), {0xE9, 0x1B, 0x00, 0x00, 0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC}},
++};
++
++struct alignas(16) SlotList {
++    std::uint32_t capacity, count;
++    std::uint8_t* data;
++    std::uint8_t own[4 * kSlotSize];
++};
++static_assert(offsetof(SlotList, data) == 0x08 && offsetof(SlotList, own) == 0x10);
++
++using BalanceFn = std::int64_t (TITLE_ABI *)();
++using HudFn = void (TITLE_ABI *)(std::int64_t, std::int64_t, std::int64_t, std::int64_t);
++using EntityFn = std::uint64_t (TITLE_ABI *)(std::uint32_t);
++using ReadyFn = std::uint32_t (TITLE_ABI *)(std::uint32_t, std::uint64_t);
++using CurrencyDefFn = void* (TITLE_ABI *)(std::uint32_t);
++using NewTransactionFn = std::uint64_t (TITLE_ABI *)(std::uint64_t, std::uint32_t, std::uint8_t, std::uint32_t);
++using FindSlotsFn = std::uint8_t (TITLE_ABI *)(std::uint64_t, std::uint32_t, std::int64_t, SlotList*, void*, void*);
++using MakeChangeFn = void (TITLE_ABI *)(void*, std::uint32_t, std::int64_t, const std::uint8_t*, std::uint32_t, std::uint8_t,
++                                        std::uint32_t, const std::uint8_t*, std::uint64_t, std::uint8_t);
++using AddChangeFn = void (TITLE_ABI *)(std::uint64_t, void*, std::uint8_t);
++using FreeChangeFn = void (TITLE_ABI *)(void*);
++using CommitFn = void (TITLE_ABI *)(std::uint64_t, std::uint32_t*, std::uint64_t*);
++using FreeFn = void (TITLE_ABI *)(void*);
++using DeleteTransactionFn = void (TITLE_ABI *)(std::uint64_t, std::uint32_t);
++
++int g_state = 0;   // 0 not checked, 1 usable, -1 not usable
++bool g_faulted = false;
++
++template<class T> bool peek(std::uintptr_t at, T& value) noexcept {
++    return at && !process_memory::read(at, {reinterpret_cast<char*>(&value), sizeof(value)});
++}
++
++bool check() noexcept {
++    if (g_faulted) return false;
++    if (g_state) return g_state > 0;
++    g_state = -1;
++    const auto base = native_invoker::game_image_base();
++    std::uint32_t pe{}, stamp{}, size{};
++    if (!base || !peek(base + 0x3C, pe) || pe < 0x40 || pe > 0x1000 || !peek(base + pe + 8, stamp) ||
++        !peek(base + pe + 0x18 + 0x38, size)) return false;
++    if (stamp != kBuild || size != kImageSize) return false;
++    for (const auto& sig : kSigs) {
++        std::uint8_t now[12]{};
++        if (!peek(base + sig.rva, now) || std::memcmp(now, sig.bytes, 12) != 0) return false;
++    }
++    g_state = 1;
++    return true;
++}
++
++// The local player's inventory entity: the object the game's own balance getters read.
++bool guarded_inventory(std::uint64_t& inventory) noexcept {
++    const auto base = native_invoker::game_image_base();
++    inventory = 0;
++    BC_TRY {
++        const auto info = *reinterpret_cast<const std::uint64_t*>(base + kInfoRva);
++        if (!info) return false;
++        const auto handle = *reinterpret_cast<const std::uint32_t*>(info + kPedHandleOff);
++        if (!handle) return false;
++        inventory = reinterpret_cast<EntityFn>(base + kEntityFromHandleRva)(handle);
++        return inventory != 0;
++    } BC_CATCH {
++        inventory = 0;
++        return false;
++    }
++}
++
++bool guarded_balance(std::uint64_t rva, std::int64_t& out) noexcept {
++    BC_TRY {
++        out = reinterpret_cast<BalanceFn>(native_invoker::game_image_base() + rva)();
++        return true;
++    } BC_CATCH {
++        return false;
++    }
++}
++}  // namespace
++
++bool available() noexcept { return check(); }
++
++bool balance(std::int64_t& value) noexcept { return check() && guarded_balance(kBankRva, value); }
++
++bool balances(std::int64_t out[4]) noexcept {
++    return check() && guarded_balance(kCashRva, out[0]) && guarded_balance(kBankRva, out[1]) &&
++        guarded_balance(kStashRva, out[2]) && guarded_balance(kTotalRva, out[3]);
++}
++
++bool post_wallet_hud() noexcept {
++    if (!check()) return false;
++    std::int64_t cash{}, bank{}, stash{}, total{};
++    if (!guarded_balance(kCashRva, cash) || !guarded_balance(kBankRva, bank) || !guarded_balance(kStashRva, stash) ||
++        !guarded_balance(kTotalRva, total)) return false;
++    BC_TRY {
++        reinterpret_cast<HudFn>(native_invoker::game_image_base() + kHudRva)(total, cash, stash, bank);
++        return true;
++    } BC_CATCH {
++        return false;
++    }
++}
++
++int pay(std::int64_t amount, std::int64_t& fits) noexcept {
++    fits = 0;
++    if (amount < 1 || !check()) return 3;
++    std::uint64_t inventory = 0;
++    if (!guarded_inventory(inventory)) return 1;
++    std::uint32_t id{};
++    std::uint64_t storage{}, query{};
++    if (!peek(inventory + 0x0C, id) || !peek(inventory + 0x10, storage) || !peek(inventory + kQueryOff, query) || !query) return 1;
++    const auto base = native_invoker::game_image_base();
++    // Plain data only past this point: a jump out of the guarded block does not run destructors.
++    SlotList slots;
++    alignas(16) std::uint8_t change[0x200];
++    alignas(16) std::uint8_t item_id[16];
++    volatile std::int64_t paid = 0;
++    int result = 3;
++    BC_TRY {
++        if (!reinterpret_cast<ReadyFn>(base + kReadyRva)(id, storage)) { result = 1; goto done; }
++        {
++            void* definition = reinterpret_cast<CurrencyDefFn>(base + kCurrencyDefRva)(kBankBucket);
++            if (!definition) { result = 2; goto done; }
++            const auto none = *reinterpret_cast<const std::uint32_t*>(base + kNoTransactionRva);
++            std::uint32_t transaction = none;
++            std::uint64_t tx = reinterpret_cast<NewTransactionFn>(base + kNewTransactionRva)(query, kPayReason, 0, 0);
++            if (!tx) { result = 2; goto done; }
++            slots.capacity = 4;
++            slots.count = 0;
++            slots.data = slots.own;
++            const bool found = reinterpret_cast<FindSlotsFn>(base + kFindSlotsRva)(query, kMoneyItem, amount, &slots, definition, nullptr) != 0;
++            for (std::uint32_t k = 0; found && slots.data && k < slots.count && k < 64; ++k) {
++                const std::uint8_t* slot = slots.data + k * kSlotSize;
++                const auto slot_id = *reinterpret_cast<const std::uint32_t*>(slot + 0x30);
++                const auto part = *reinterpret_cast<const std::int64_t*>(slot + 0x20);
++                if (!slot_id || !*reinterpret_cast<const std::uint64_t*>(slot) ||
++                    !*reinterpret_cast<const std::uint64_t*>(slot + 8) || part <= 0) continue;
++                std::memset(change, 0, sizeof(change));
++                std::memcpy(item_id, reinterpret_cast<const void*>(base + kNoItemIdRva), 16);
++                reinterpret_cast<MakeChangeFn>(base + kMakeChangeRva)(change, kMoneyItem, part, slot, slot_id, 0, kPayReason, item_id, 0, 1);
++                reinterpret_cast<AddChangeFn>(base + kAddChangeRva)(tx, change, 0);
++                reinterpret_cast<FreeChangeFn>(base + kFreeChangeRva)(change);
++                paid = paid + part;
++            }
++            if (*reinterpret_cast<const std::uint32_t*>(tx + kTxChangesOff))
++                reinterpret_cast<CommitFn>(base + kCommitRva)(query, &transaction, &tx);
++            else
++                (*reinterpret_cast<DeleteTransactionFn**>(tx))[3](tx, 1);
++            if (slots.data && slots.data != slots.own) reinterpret_cast<FreeFn>(base + kFreeRva)(slots.data);
++            if (transaction != none) result = 0;
++            else result = found && slots.count && !paid ? 4 : 2;
++        }
++    done:;
++    } BC_CATCH {
++        g_faulted = true;
++        result = 3;
++    }
++    fits = paid;
++    return result;
++}
++}  // namespace bank_cash
+diff --git i/src/bank_cash.hpp w/src/bank_cash.hpp
+new file mode 100644
+index 0000000..3073ba7
+--- /dev/null
++++ w/src/bank_cash.hpp
+@@ -0,0 +1,20 @@
++// BuckMe: paying money into the story character's bank account through the game's own transaction code.
++//
++// The wallet holds at most $20,000, so larger sums go to the bank, where the game books them as a real deposit.
++#pragma once
++
++#include <cstdint>
++
++namespace bank_cash {
++// This is the game build the addresses are for, and every function used starts with the bytes recorded for it.
++bool available() noexcept;
++// The balance as the game's own getter reports it; false if it cannot be read.
++bool balance(std::int64_t& value) noexcept;
++// Pay `amount` into the account: 0 taken, 1 inventory not ready, 2 refused, 3 fault, 4 account full.
++// `fits` is how much of it the account has room for.
++int pay(std::int64_t amount, std::int64_t& fits) noexcept;
++// The game's four getters: cash, bank, stash, total (for the log).
++bool balances(std::int64_t out[4]) noexcept;
++// The wallet's own getter and the HUD's "wallet updated" message, so a changed balance shows at once.
++bool post_wallet_hud() noexcept;
++}
+diff --git i/src/extra_features.cpp w/src/extra_features.cpp
+index 7055376..7538954 100644
+--- i/src/extra_features.cpp
++++ w/src/extra_features.cpp
+@@ -475,7 +475,7 @@ void refresh() {
+             status_time = GetTickCount64();
+         }
+         status_pending.store(false);
+-    })) status_pending.store(false);
++    }, false)) status_pending.store(false);
+ }
+ 
+ std::optional<Status> status() {
+diff --git i/src/game_features.cpp w/src/game_features.cpp
+index adc0b6b..ac5b0ab 100644
+--- i/src/game_features.cpp
++++ w/src/game_features.cpp
+@@ -1,6 +1,7 @@
+ #include "game_features.hpp"
+ 
+ #include "logger.hpp"
++#include "bank_cash.hpp"
+ #include "native_invoker.hpp"
+ #include "process_memory.hpp"
+ #include "world_features.hpp"
+@@ -81,7 +82,7 @@ struct alignas(16) FindItemCallback {
+     std::uint32_t key_filter;
+     std::uint32_t name_hash;
+     std::uint8_t padding[0x40];
+-    bool (*invoke)(FindItemCallback*, void*, std::uint32_t);
++    bool (TITLE_ABI *invoke)(FindItemCallback*, void*, std::uint32_t);
+ };
+ static_assert(offsetof(FindItemCallback, result) == 0x00);
+ static_assert(offsetof(FindItemCallback, key_filter) == 0x08);
+@@ -175,15 +176,15 @@ bool submit_weapon_acquisition(native_invoker::Ped ped, std::uint32_t weapon) no
+     __try {
+ #endif
+         if (!ped.Low) return false;
+-        const auto resolve_ped = reinterpret_cast<void* (*)(const native_invoker::Ped*)>(base + 0x0526E340);
+-        const auto get_inventory = reinterpret_cast<void* (*)(std::uint32_t)>(base + 0x004DD470);
++        const auto resolve_ped = reinterpret_cast<void* (TITLE_ABI *)(const native_invoker::Ped*)>(base + 0x0526E340);
++        const auto get_inventory = reinterpret_cast<void* (TITLE_ABI *)(std::uint32_t)>(base + 0x004DD470);
+         const auto entity = reinterpret_cast<std::uintptr_t>(resolve_ped(&ped));
+         std::uint32_t entity_id{};
+         if (!entity || process_memory::read(entity + 0x9C,
+                 {reinterpret_cast<char*>(&entity_id), sizeof(entity_id)})) return false;
+         const auto inventory = reinterpret_cast<std::uintptr_t>(get_inventory(entity_id));
+         if (!inventory) return false;
+-        const auto submit = reinterpret_cast<void (*)(void*, std::uint32_t*, WeaponInventoryRequest*, void*)>(
++        const auto submit = reinterpret_cast<void (TITLE_ABI *)(void*, std::uint32_t*, WeaponInventoryRequest*, void*)>(
+             base + 0x02EE4C60);
+         submit(reinterpret_cast<void*>(inventory + 0x190), &transaction, &request, callback);
+         return transaction != invalid;
+@@ -219,8 +220,8 @@ bool read_original_ammo(native_invoker::Ped ped, bool& enabled, std::optional<bo
+     __try {
+ #endif
+         const auto base = native_invoker::game_image_base();
+-        const auto resolve = reinterpret_cast<void* (*)(const native_invoker::Ped*)>(base + 0x0526E340);
+-        const auto inventory_component = reinterpret_cast<void* (*)(std::uint32_t)>(base + 0x004DD470);
++        const auto resolve = reinterpret_cast<void* (TITLE_ABI *)(const native_invoker::Ped*)>(base + 0x0526E340);
++        const auto inventory_component = reinterpret_cast<void* (TITLE_ABI *)(std::uint32_t)>(base + 0x004DD470);
+         const auto entity = reinterpret_cast<std::uintptr_t>(resolve(&ped));
+         std::uint32_t id{};
+         if (!entity || process_memory::read(entity + 0x9C, {reinterpret_cast<char*>(&id), sizeof(id)})) return false;
+@@ -228,7 +229,7 @@ bool read_original_ammo(native_invoker::Ped ped, bool& enabled, std::optional<bo
+         std::uint8_t flags{};
+         if (!component || process_memory::read(component + 0x44E, {reinterpret_cast<char*>(&flags), sizeof(flags)})) return false;
+         enabled = (flags & 1) != 0;
+-        const auto weapon_component = reinterpret_cast<void* (*)(void*)>(base + 0x052DA260);
++        const auto weapon_component = reinterpret_cast<void* (TITLE_ABI *)(void*)>(base + 0x052DA260);
+         const auto weapon = reinterpret_cast<std::uintptr_t>(weapon_component(reinterpret_cast<void*>(entity)));
+         weapon_enabled.reset();
+         if (weapon) {
+@@ -250,8 +251,8 @@ bool restore_weapon_ammo_flag(native_invoker::Ped ped, bool enabled) noexcept {
+     __try {
+ #endif
+         const auto base = native_invoker::game_image_base();
+-        const auto resolve = reinterpret_cast<void* (*)(const native_invoker::Ped*)>(base + 0x0526E340);
+-        const auto get_weapon = reinterpret_cast<void* (*)(void*)>(base + 0x052DA260);
++        const auto resolve = reinterpret_cast<void* (TITLE_ABI *)(const native_invoker::Ped*)>(base + 0x0526E340);
++        const auto get_weapon = reinterpret_cast<void* (TITLE_ABI *)(void*)>(base + 0x052DA260);
+         void* entity = resolve(&ped);
+         if (!entity) return false;
+         const auto weapon = reinterpret_cast<std::uintptr_t>(get_weapon(entity));
+@@ -316,10 +317,10 @@ const char* apply_cash(std::uintptr_t base, std::int64_t amount,
+ #if defined(_MSC_VER)
+     __try {
+ #endif
+-        const auto get_inventory = reinterpret_cast<void* (*)()>(base + kGetLocalPlayerInventory);
+-        const auto get_item_definition = reinterpret_cast<const void* (*)(std::uint32_t)>(
++        const auto get_inventory = reinterpret_cast<void* (TITLE_ABI *)()>(base + kGetLocalPlayerInventory);
++        const auto get_item_definition = reinterpret_cast<const void* (TITLE_ABI *)(std::uint32_t)>(
+             base + kGetInventoryItemDef);
+-        const auto for_each_collection = reinterpret_cast<void (*)(void*, const void*, FindItemCallback*)>(
++        const auto for_each_collection = reinterpret_cast<void (TITLE_ABI *)(void*, const void*, FindItemCallback*)>(
+             base + kInventoryForEachItemCollection);
+         void* inventory = get_inventory();
+         if (!inventory) return "the local player's inventory is not ready";
+@@ -644,7 +645,7 @@ void refresh_player_health() {
+             update_health(std::nullopt);
+         }
+         g_health_refresh_pending.store(false, std::memory_order_release);
+-    })) {
++    }, false)) {
+         update_health(std::nullopt);
+         g_health_refresh_pending.store(false, std::memory_order_release);
+     }
+@@ -913,6 +914,8 @@ bool set_cash(std::int64_t amount) {
+         g_status.store(Text::PlayerActionPending, std::memory_order_release);
+         return false;
+     }
++    // The wallet holds at most $20,000, and an emptied cash item can be deleted by the game: stay between $1 and the cap.
++    amount = std::clamp<std::int64_t>(amount, 1, player_progress::wallet_cap);
+     g_status.store(Text::CashQueued, std::memory_order_release);
+     if (!native_invoker::queue([amount] {
+         const auto base = native_invoker::game_image_base();
+@@ -920,11 +923,17 @@ bool set_cash(std::int64_t amount) {
+         std::int64_t actual{};
+         const char* error = cash_functions_available(base)
+             ? apply_cash(base, amount, previous, actual) : "cash functions are unavailable";
+-        g_status.store(error ? Text::CashFailed : Text::CashUpdated, std::memory_order_release);
+         g_player_action_pending.store(false, std::memory_order_release);
++        if (error && std::strcmp(error, "the cash item was not found in the local inventory") == 0) {
++            // An empty wallet has no cash item to write to: pay the amount in as a reward, which creates it.
++            gta6master_log::write("Set cash: the wallet has no cash item; paying the amount in instead.");
++            if (player_progress::add_cash(amount)) return;
++        }
++        g_status.store(error ? Text::CashFailed : Text::CashUpdated, std::memory_order_release);
+         if (error) {
+             gta6master_log::write(std::string("Set cash failed: ") + error);
+         } else {
++            bank_cash::post_wallet_hud();
+             gta6master_log::write("Cash updated. previous=" + std::to_string(previous) +
+                 ", requested=" + std::to_string(amount) + ", readback=" + std::to_string(actual));
+         }
+diff --git i/src/native_invoker.cpp w/src/native_invoker.cpp
+index c62e308..06560b1 100644
+--- i/src/native_invoker.cpp
++++ w/src/native_invoker.cpp
+@@ -498,12 +498,12 @@ std::wstring status() {
+     return g_status;
+ }
+ 
+-bool queue(std::function<void()> callback) {
++bool queue(std::function<void()> callback, bool log) {
+     if (!callback || !g_ready.load(std::memory_order_acquire) ||
+         !g_hook_active.load(std::memory_order_acquire)) return false;
+     std::lock_guard lock(g_queue_mutex);
+     g_queue.push_back(std::move(callback));
+-    gta6master_log::write("Queued an action for the game script thread.");
++    if (log) gta6master_log::write("Queued an action for the game script thread.");
+     return true;
+ }
+ 
+diff --git i/src/native_invoker.hpp w/src/native_invoker.hpp
+index bf7cd78..5f98c2c 100644
+--- i/src/native_invoker.hpp
++++ w/src/native_invoker.hpp
+@@ -8,6 +8,13 @@
+ #include <type_traits>
+ #include <utility>
+ 
++// The title's own functions are Win64; a native Linux build calls them through ms_abi pointers.
++#if defined(__linux__)
++#define TITLE_ABI __attribute__((ms_abi))
++#else
++#define TITLE_ABI
++#endif
++
+ namespace native_invoker {
+ 
+ struct alignas(16) scrGuid {
+@@ -86,7 +93,8 @@ bool shutdown();
+ [[nodiscard]] std::uintptr_t game_image_base();
+ [[nodiscard]] std::size_t handler_count() noexcept;
+ [[nodiscard]] std::wstring status();
+-bool queue(std::function<void()> callback);
++// `log` = false for routine polling (menu state refresh), so it does not flood the log.
++bool queue(std::function<void()> callback, bool log = true);
+ 
+ template<typename Return, typename... Arguments>
+ Return invoke(std::uint64_t hash, Arguments&&... arguments) noexcept {
+diff --git i/src/player_progress.cpp w/src/player_progress.cpp
+index bf34fa0..c8a3c3d 100644
+--- i/src/player_progress.cpp
++++ w/src/player_progress.cpp
+@@ -4,6 +4,7 @@
+ #include "native_invoker.hpp"
+ #include "process_memory.hpp"
+ #include "logger.hpp"
++#include "bank_cash.hpp"
+ #include <windows.h>
+ #include <algorithm>
+ #include <array>
+@@ -27,10 +28,15 @@ constexpr std::uint64_t criminal_state = 0x8E7E5529D775CC9F, criminal_reset = 0x
+ constexpr std::uint64_t criminal_transition = 0x708516B9C4A33070;
+ constexpr std::uint64_t get_player = 0x2DFE46C8D8A0DAA1;
+ std::atomic<bool> cash_active{};
++struct Bank {
++    bool active{};
++    std::int64_t before{};
++    ULONGLONG submitted{};
++} bank;
+ struct Cash {
+     Ped ped{};
+     void* inventory{};
+-    std::int64_t remaining{}, expected{};
++    std::int64_t remaining{}, expected{}, before{};
+     ULONGLONG submitted{};
+     std::uint32_t transaction{};
+ } cash;
+@@ -97,12 +103,12 @@ bool submit_grade(int grade, std::uintptr_t object) noexcept {
+     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+ }
+ void* inventory() noexcept {
+-    __try { return reinterpret_cast<void* (*)()>(game_image_base() + 0x02EDE700)(); }
++    __try { return reinterpret_cast<void* (TITLE_ABI *)()>(game_image_base() + 0x02EDE700)(); }
+     __except(EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+ }
+ bool cash_balance(void* owner, std::int64_t& result) noexcept {
+     __try {
+-        result = reinterpret_cast<std::int64_t (*)(void*, std::uint32_t, std::uint32_t)>(
++        result = reinterpret_cast<std::int64_t (TITLE_ABI *)(void*, std::uint32_t, std::uint32_t)>(
+             game_image_base() + 0x00B1EF00)(owner, 0x7C407083, 0x96F2DE61);
+         return result >= 0;
+     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+@@ -128,7 +134,7 @@ bool grant_cash(void* owner, std::int64_t amount, std::uint32_t& transaction) no
+         0, 1, 1, &reward, 0, 0, nullptr};
+     __try {
+         // The worker deep-copies both arrays before enqueueing its owned transaction object.
+-        reinterpret_cast<void (*)(void*, std::uint32_t*, const RewardRequest*, std::uint8_t)>(
++        reinterpret_cast<void (TITLE_ABI *)(void*, std::uint32_t*, const RewardRequest*, std::uint8_t)>(
+             game_image_base() + 0x01BDFAB0)(owner, &transaction, &request, 2);
+         std::uint32_t invalid{};
+         return read(game_image_base() + 0x0AB3CD80, invalid) && transaction != invalid;
+@@ -142,8 +148,11 @@ void finish_cash(Text result) {
+ bool submit_cash_batch() {
+     std::int64_t before{};
+     if (!cash_balance(cash.inventory, before)) return false;
+-    const auto amount = std::min<std::int64_t>(cash.remaining, 100000);
+-    if (before > INT64_MAX - amount) return false;
++    // The wallet holds at most $20,000: ask for no more than fits, or the balance never reaches what was asked.
++    const auto room = wallet_cap - before;
++    if (room <= 0) { cash.remaining = 0; return false; }
++    const auto amount = std::min<std::int64_t>({cash.remaining, 100000, room});
++    cash.before = before;
+     cash.expected = before + amount;
+     if (!grant_cash(cash.inventory, amount, cash.transaction)) return false;
+     cash.remaining -= amount;
+@@ -208,12 +217,35 @@ bool add_cash(std::int64_t amount) {
+         auto* owner = inventory();
+         if (!ped.IsValid() || !owner) return Text::LocalPlayerNotReady;
+         cash = {ped, owner, amount};
+-        if (!submit_cash_batch()) { cash = {}; return Text::CashTransactionFailed; }
++        if (!submit_cash_batch()) {
++            const auto full = cash.remaining == 0;
++            cash = {};
++            return full ? Text::CashWalletFull : Text::CashTransactionFailed;
++        }
+         cash_active.store(true);
+         return Text::CashTransactionPending;
+     });
+ }
+-bool cash_busy() noexcept { return cash_active.load(); }
++bool cash_busy() noexcept { return cash_active.load() || bank.active; }
++bool bank_available() noexcept { return handlers({get_player}) && bank_cash::available(); }
++bool add_bank(std::int64_t amount) {
++    if (!bank_available() || amount <= 0 || amount > 999999999 || cash_busy()) return false;
++    return game_features::queue_action(Text::ActionQueued, [amount] {
++        if (cash_busy()) return Text::PlayerActionAlreadyQueued;
++        std::int64_t before{}, fits{};
++        if (!bank_cash::balance(before)) return Text::LocalPlayerNotReady;
++        const auto result = bank_cash::pay(amount, fits);
++        gta6master_log::write("BuckMe " + std::to_string(before) + ": paying in " + std::to_string(amount) +
++            ", the account takes " + std::to_string(fits) + ": " +
++            (result == 0 ? "taken" : result == 1 ? "not ready" : result == 2 ? "refused" : result == 3 ? "fault" : "full"));
++        if (result == 1) return Text::LocalPlayerNotReady;
++        if (result == 2 || result == 3) return Text::BankCashRefused;
++        if (result == 4) return Text::BankCashFull;
++        bank = {true, before, GetTickCount64()};
++        return Text::BankCashPending;
++    });
++}
++
+ void tick() {
+     if (pending_relation >= 0 && GetTickCount64() >= relation_due) {
+         const auto points = pending_relation;
+@@ -259,20 +291,40 @@ void tick() {
+             record.due = now + 1500;
+         }
+     }
++    if (bank.active) {
++        std::int64_t now{};
++        if (bank_cash::balance(now) && now > bank.before) {
++            bank.active = false;
++            gta6master_log::write("BuckMe " + std::to_string(bank.before) + " -> " + std::to_string(now) + " after " +
++                std::to_string(GetTickCount64() - bank.submitted) + " ms");
++            game_features::report_status(Text::BankCashDone);
++        } else if (GetTickCount64() - bank.submitted > 8000) {
++            bank.active = false;
++            std::int64_t all[4]{};
++            if (bank_cash::balances(all))
++                gta6master_log::write("BuckMe unconfirmed: cash " + std::to_string(all[0]) + ", bank " + std::to_string(all[1]) +
++                    ", stash " + std::to_string(all[2]) + ", total " + std::to_string(all[3]));
++            game_features::report_status(Text::BankCashUnconfirmed);
++        }
++    }
+     if (!cash_active.load()) return;
+     if (!(invoke<Ped>(get_player, 0) == cash.ped) || inventory() != cash.inventory) {
+         finish_cash(Text::CashTransactionInterrupted); return;
+     }
+     std::int64_t balance{};
+     if (!cash_balance(cash.inventory, balance)) { finish_cash(Text::CashTransactionInterrupted); return; }
+-    if (balance == cash.expected) {
+-        if (cash.remaining == 0) finish_cash(Text::CashTransactionComplete);
++    if (balance >= cash.expected) {
++        if (cash.remaining == 0) { bank_cash::post_wallet_hud(); finish_cash(Text::CashTransactionComplete); }
+         else if (!submit_cash_batch()) finish_cash(Text::CashTransactionFailed);
++    } else if (balance > cash.before && balance >= wallet_cap) {
++        bank_cash::post_wallet_hud();
++        finish_cash(Text::CashTransactionComplete);   // The game stopped at its own cap.
+     } else if (GetTickCount64() - cash.submitted > 10000) finish_cash(Text::CashTransactionUnconfirmed);
+ }
+ void shutdown() {
+     pending_relation = -1;
+     for (auto& record : records) record.active = false;
++    bank.active = false;
+     if (cash_active.load()) finish_cash(Text::CashTransactionInterrupted);
+ }
+ } // namespace player_progress
+diff --git i/src/player_progress.hpp w/src/player_progress.hpp
+index 5b57fde..eec011b 100644
+--- i/src/player_progress.hpp
++++ w/src/player_progress.hpp
+@@ -11,6 +11,9 @@ bool set_criminal_record(int character, int level);
+ bool cash_transactions_available() noexcept;
+ bool add_cash(std::int64_t amount);
+ bool cash_busy() noexcept;
++constexpr std::int64_t wallet_cap = 20000; // Pocket cash is capped by the game at $20,000 per character.
++bool bank_available() noexcept;
++bool add_bank(std::int64_t amount);
+ void tick();
+ void shutdown();
+ }
+diff --git i/src/settings.cpp w/src/settings.cpp
+index 6515986..312b7f6 100644
+--- i/src/settings.cpp
++++ w/src/settings.cpp
+@@ -61,6 +61,8 @@ void load() {
+         if (key == "language" && (value == "es" || value == "en" || value == "zh")) loaded.language = value;
+         else if (key == "ui_scale") loaded.ui_scale = to_float(value, 1.0f, 0.6f, 2.0f);
+         else if (key == "pad_combo") loaded.pad_combo = std::clamp(to_int(value, 0), 0, 15);
++        else if (key == "open_key") loaded.open_key = std::clamp(to_int(value, 0x78), 1, 0xFE);
++        else if (key == "pad_custom") loaded.pad_custom = static_cast<std::uint32_t>(std::clamp(to_int(value, 0), 0, 0x3FFF));
+         else if (key == "hold_game_input") loaded.hold_game_input = value != "0";
+         else if (key == "seat_in_spawned") loaded.seat_in_spawned = value != "0";
+         else if (key == "open_at_left") loaded.open_at_left = value != "0";
+@@ -85,7 +87,8 @@ bool save() {
+     if (path.empty()) return false;
+     std::error_code error;
+     std::filesystem::create_directories(path.parent_path(), error);
+-    const auto temporary = path.wstring() + L".tmp";
++    auto temporary = path;
++    temporary += ".tmp";
+     {
+         std::ofstream stream(temporary.c_str(), std::ios::binary | std::ios::trunc);
+         if (!stream) return false;
+@@ -94,6 +97,8 @@ bool save() {
+         stream << "language=" << s.language << "\n";
+         stream << "ui_scale=" << s.ui_scale << "\n";
+         stream << "pad_combo=" << s.pad_combo << "\n";
++        stream << "open_key=" << s.open_key << "\n";
++        stream << "pad_custom=" << s.pad_custom << "\n";
+         stream << "hold_game_input=" << (s.hold_game_input ? 1 : 0) << "\n";
+         stream << "seat_in_spawned=" << (s.seat_in_spawned ? 1 : 0) << "\n";
+         stream << "open_at_left=" << (s.open_at_left ? 1 : 0) << "\n";
+diff --git i/src/settings.hpp w/src/settings.hpp
+index b5abb2d..9e162cc 100644
+--- i/src/settings.hpp
++++ w/src/settings.hpp
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <cstdint>
+ 
+ // Claude Opus 5.5 (CGBJ-080): menu settings kept between sessions, in
+ // %LOCALAPPDATA%\gta6master\settings.ini (UTF-8, one "key=value" per line).
+@@ -11,7 +12,9 @@ namespace settings {
+ struct Settings {
+     std::string language{"es"};      // "es", "en" or "zh"
+     float ui_scale{1.0f};            // On top of the automatic scale from the game window height.
+-    int pad_combo{0};                // Index into the menu's combo presets.
++    int pad_combo{0};                // Index into the menu's combo presets; the one after the last is "custom".
++    int open_key{0x78};              // Virtual key that opens the menu in the PengVIn build (the Windows build uses Insert).
++    std::uint32_t pad_custom{0};     // PengVIn pad buttons recorded as the custom combo.
+     bool hold_game_input{true};      // Ask VIctory to keep input from the game while the menu is open.
+     bool seat_in_spawned{true};      // Put the player into a vehicle the menu spawns.
+     bool open_at_left{true};         // Place the menu at the left of the game window.
+diff --git i/src/trainer_features.cpp w/src/trainer_features.cpp
+index 89f57cd..566199f 100644
+--- i/src/trainer_features.cpp
++++ w/src/trainer_features.cpp
+@@ -93,7 +93,7 @@ bool executable(std::uintptr_t rva) noexcept {
+ std::uintptr_t resolve(Entity guid) noexcept {
+     if (!guid.IsValid() || !executable(0x007BA630)) return 0;
+     __try {
+-        return reinterpret_cast<std::uintptr_t (*)(const Entity*)>(game_image_base() + 0x007BA630)(&guid);
++        return reinterpret_cast<std::uintptr_t (TITLE_ABI *)(const Entity*)>(game_image_base() + 0x007BA630)(&guid);
+     } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
+ }
+ std::uintptr_t component(Entity guid, std::uintptr_t getter) noexcept {
+@@ -101,14 +101,14 @@ std::uintptr_t component(Entity guid, std::uintptr_t getter) noexcept {
+     std::uint32_t id{};
+     if (!read(entity ? entity + 0x9C : 0, id) || !executable(getter)) return 0;
+     __try {
+-        return reinterpret_cast<std::uintptr_t (*)(std::uint32_t)>(game_image_base() + getter)(id);
++        return reinterpret_cast<std::uintptr_t (TITLE_ABI *)(std::uint32_t)>(game_image_base() + getter)(id);
+     } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
+ }
+ bool restore_ragdoll(Entity guid, int state) noexcept {
+     const auto comp = component(guid, 0x050F21C0);
+     if (!comp || !executable(0x00EC7D40)) return false;
+     __try {
+-        reinterpret_cast<void (*)(void*, int)>(game_image_base() + 0x00EC7D40)(reinterpret_cast<void*>(comp), state);
++        reinterpret_cast<void (TITLE_ABI *)(void*, int)>(game_image_base() + 0x00EC7D40)(reinterpret_cast<void*>(comp), state);
+         return true;
+     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+ }
+@@ -119,7 +119,7 @@ bool breath_limit(Entity guid, float& limit) noexcept {
+     const auto entity = resolve(guid);
+     if (!entity || !executable(0x00A78F00)) return false;
+     __try {
+-        limit = reinterpret_cast<float (*)(void*)>(game_image_base() + 0x00A78F00)(reinterpret_cast<void*>(entity));
++        limit = reinterpret_cast<float (TITLE_ABI *)(void*)>(game_image_base() + 0x00A78F00)(reinterpret_cast<void*>(entity));
+         return std::isfinite(limit);
+     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+ }
+@@ -130,7 +130,7 @@ bool vehicle_part(Entity guid, std::uint32_t category, std::uint32_t& part) noex
+         !executable(0x01244DC0)) return false;
+     __try {
+         // Scarlett's accessor reads the part at +0x20, unlike the PS5 menu's +0x1C.
+-        reinterpret_cast<void (*)(std::uint32_t*, std::uint32_t, std::uint32_t)>(
++        reinterpret_cast<void (TITLE_ABI *)(std::uint32_t*, std::uint32_t, std::uint32_t)>(
+             game_image_base() + 0x01244DC0)(&part, id, category);
+         return true;
+     } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+@@ -357,22 +357,45 @@ bool set_enabled(Toggle feature, bool value) {
+     return game_features::queue_action(Text::ActionQueued, std::move(action));
+ }
+ bool armour_available() noexcept { return handlers({player, armour_max, armour_set}); }
++// Armour is capacity the game gives a ped: without a vest there is none to fill. The player's armour profile (an unnamed native
++// taking joaat("standard_player_armour"), as Kerosene and worldsmith use it) gives it to some characters at once, so it is
++// asked for first and the refill is tried again a moment later.
++constexpr std::uint64_t armour_profile = 0x3A50383585BB93AA;
++constexpr std::uint32_t standard_player_armour = 0xA15C4005u;
++ULONGLONG armour_retry_at{};
++int fill_armour(const Ped& ped) {
++    int parts{};
++    for (int part = 0; part < 6; ++part) {
++        const auto maximum = invoke<float>(armour_max, ped, part);
++        if (!std::isfinite(maximum) || maximum <= 0) continue;
++        invoke<void>(armour_set, ped, maximum, part);
++        ++parts;
++    }
++    return parts;
++}
+ bool refill_armour() {
+     if (!armour_available()) return false;
+     return game_features::queue_action(Text::ActionQueued, [] {
+         const auto ped = invoke<Ped>(player, 0);
+         if (!ped.IsValid()) return Text::LocalPlayerNotReady;
+-        int parts{};
+-        for (int part = 0; part < 6; ++part) {
+-            const auto maximum = invoke<float>(armour_max, ped, part);
+-            if (!std::isfinite(maximum) || maximum <= 0) continue;
+-            invoke<void>(armour_set, ped, maximum, part);
+-            ++parts;
+-        }
++        const int parts = fill_armour(ped);
+         gta6master_log::write("Armour refill requested for " + std::to_string(parts) + " body parts.");
+-        return parts ? Text::ArmourSent : Text::ArmourUnavailable;
++        if (parts) return Text::ArmourSent;
++        gta6master_log::write("No armour capacity: asking for the player's armour profile, then trying again.");
++        invoke<void>(armour_profile, ped, standard_player_armour);
++        armour_retry_at = GetTickCount64() + 800;
++        return Text::ActionQueued;
+     });
+ }
++void armour_retry() {
++    if (!armour_retry_at || GetTickCount64() < armour_retry_at) return;
++    armour_retry_at = 0;
++    const auto ped = invoke<Ped>(player, 0);
++    if (!ped.IsValid()) return;
++    const int parts = fill_armour(ped);
++    gta6master_log::write("Armour refill after the profile: " + std::to_string(parts) + " body parts.");
++    game_features::report_status(parts ? Text::ArmourSent : Text::ArmourUnavailable);
++}
+ bool fuel_available() noexcept { return handlers({player, current_vehicle, fuel_set}); }
+ bool refill_fuel() {
+     if (!fuel_available()) return false;
+@@ -391,6 +414,7 @@ void set_noclip_speed(float speed) noexcept {
+     if (std::isfinite(speed)) noclip_speed.store(std::clamp(speed, 1.0f, 100.0f));
+ }
+ void tick() {
++    armour_retry();
+     if (stopping) return;
+     teleport_tick();
+     bool needed = false;
+diff --git i/src/translations.inc w/src/translations.inc
+index 4e699ef..66c2680 100644
+--- i/src/translations.inc
++++ w/src/translations.inc
+@@ -1,5 +1,5 @@
+ // Keep both languages in each entry. The ### suffix fixes the ImGui widget ID.
+-MESSAGE(AppTitle, "GTAVI Master", "GTAVI Master")
++MESSAGE(AppTitle, "Topper Trainer", "Topper Trainer")
+ MESSAGE(LanguageMenu, "&Language", "语言(&L)")
+ MESSAGE(FollowSystem, "System default", "跟随系统")
+ MESSAGE(English, "English", "English")
+@@ -153,11 +153,19 @@ MESSAGE(CriminalRecord, "Criminal record level###criminal_record", "犯罪档案
+ MESSAGE(ApplyCriminalRecord, "Apply criminal record###apply_criminal_record", "应用犯罪档案等级###apply_criminal_record")
+ MESSAGE(CriminalRecordApplied, "Criminal record level confirmed.", "已确认犯罪档案等级更新。")
+ MESSAGE(ProgressHelp, "Attribute ranks, criminal records and relationship changes affect character progress. Ranks are 0–100; these are not raw health values.", "属性等级、犯罪档案和伴侣关系会影响角色进度。等级范围为 0–100，并非直接设置生命数值。")
+-MESSAGE(AddCash, "Add cash through inventory transaction###add_cash", "通过库存交易增加现金###add_cash")
++MESSAGE(AddCash, "Add cash to the wallet (max $20,000)###add_cash", "通过库存交易增加现金###add_cash")
+ MESSAGE(CashTransactionPending, "Cash transaction pending. Wait before making another change.", "现金交易处理中，请等待完成后再操作。")
+ MESSAGE(CashTransactionFailed, "The cash transaction could not be submitted. No automatic retry.", "现金交易提交失败，不会自动重试。")
+ MESSAGE(CashTransactionComplete, "The requested cash balance increase was confirmed.", "已确认现金余额按请求增加。")
+ MESSAGE(CashTransactionInterrupted, "Cash processing stopped. A transaction already submitted may still complete.", "现金处理已停止，已提交的交易仍可能完成。")
++MESSAGE(CashWalletFull, "The wallet is full: pocket cash holds at most $20,000. Add to BuckMe for more.", "The wallet is full: pocket cash holds at most $20,000. Add to BuckMe for more.")
++MESSAGE(AddBuckMe, "Add to BuckMe account (bank)###add_buckme", "Add to BuckMe account (bank)###add_buckme")
++MESSAGE(BankCashUnavailable, "Paying into BuckMe is not available for this game build.", "Paying into BuckMe is not available for this game build.")
++MESSAGE(BankCashPending, "BuckMe deposit sent; waiting for the game to book it.", "BuckMe deposit sent; waiting for the game to book it.")
++MESSAGE(BankCashDone, "BuckMe deposit confirmed.", "BuckMe deposit confirmed.")
++MESSAGE(BankCashRefused, "The game did not take the BuckMe deposit.", "The game did not take the BuckMe deposit.")
++MESSAGE(BankCashFull, "The BuckMe account is full for now; its limit grows with the story.", "The BuckMe account is full for now; its limit grows with the story.")
++MESSAGE(BankCashUnconfirmed, "The BuckMe deposit was taken, but the balance did not go up in time.", "The BuckMe deposit was taken, but the balance did not go up in time.")
+ MESSAGE(CashTransactionUnconfirmed, "No balance confirmation before timeout. Processing stopped without resubmitting.", "等待余额确认超时，已停止处理，不会重复提交。")
+ MESSAGE(SavedLocations, "Saved locations", "地点收藏")
+ MESSAGE(LocationName, "Location name###location_name", "地点名称###location_name")
+diff --git i/src/translations_es.inc w/src/translations_es.inc
+index 9e447e7..eeabe98 100644
+--- i/src/translations_es.inc
++++ w/src/translations_es.inc
+@@ -1,6 +1,6 @@
+ // Claude Opus 5.5 (CGBJ-080): Spanish (Spain). Keys of translations.inc; a key not listed shows in English.
+ // No "###id" suffixes: the list menu does not use ImGui ids from labels.
+-ES(AppTitle, "GTAVI Master")
++ES(AppTitle, "Topper Trainer")
+ 
+ ES(SecFavorites, "Favoritos")
+ ES(SecPlayer, "Jugador")
+@@ -125,7 +125,7 @@ ES(Noclip, "Noclip (volar atravesando todo)")
+ ES(NoclipSpeed, "Velocidad del noclip")
+ ES(CashAmount, "Cantidad")
+ ES(SetCash, "Poner el dinero en esta cantidad")
+-ES(AddCash, "Sumar dinero (como recompensa del juego)")
++ES(AddCash, "Sumar dinero a la cartera (máx. 20.000 $)")
+ ES(RepairVehicle, "Reparar")
+ ES(BulletproofTyres, "Ruedas a prueba de balas")
+ ES(Nitro, "Nitro con recarga continua")
+@@ -267,6 +267,14 @@ ES(CashTransactionPending, "Hay una suma de dinero en curso; espera a que acabe.
+ ES(CashTransactionFailed, "No se pudo enviar la suma de dinero. No se reintenta.")
+ ES(CashTransactionComplete, "Suma de dinero confirmada.")
+ ES(CashTransactionInterrupted, "Suma de dinero parada; lo ya enviado aún puede llegar.")
++ES(CashWalletFull, "La cartera está llena: el efectivo de bolsillo admite como máximo 20.000 $. Usa BuckMe para más.")
++ES(AddBuckMe, "Sumar a la cuenta BuckMe (banco)")
++ES(BankCashUnavailable, "Ingresar en BuckMe no está disponible para esta versión del juego.")
++ES(BankCashPending, "Ingreso en BuckMe enviado; esperando a que el juego lo anote.")
++ES(BankCashDone, "Ingreso en BuckMe confirmado.")
++ES(BankCashRefused, "El juego no aceptó el ingreso en BuckMe.")
++ES(BankCashFull, "La cuenta BuckMe está llena por ahora; su límite crece con la historia.")
++ES(BankCashUnconfirmed, "El ingreso en BuckMe se aceptó, pero el saldo no subió a tiempo.")
+ ES(CashTransactionUnconfirmed, "Sin confirmación a tiempo; se ha parado sin reenviar.")
+ ES(TeleportLoading, "Cargando el destino… (puedes cancelarlo)")
+ ES(TeleportBusy, "Hay un teletransporte en curso; espera o cancélalo.")
+diff --git i/src/vehicle_spawn.cpp w/src/vehicle_spawn.cpp
+index d07ade6..aab350b 100644
+--- i/src/vehicle_spawn.cpp
++++ w/src/vehicle_spawn.cpp
+@@ -128,14 +128,14 @@ std::uint32_t submit(Request* request, int* status) noexcept {
+     // All three callbacks are optional; no DLL code/data is retained by the game.
+     alignas(16) std::array<std::uintptr_t, 12> callbacks{};
+     __try {
+-        return reinterpret_cast<std::uint32_t (*)(Request*, const void*, int*)>(
++        return reinterpret_cast<std::uint32_t (TITLE_ABI *)(Request*, const void*, int*)>(
+             game_image_base() + 0x04ABE250)(request, callbacks.data(), status);
+     } __except(EXCEPTION_EXECUTE_HANDLER) { *status = -1; return UINT32_MAX; }
+ }
+ Entity guid(std::uintptr_t entity) noexcept {
+     Entity result{};
+     __try {
+-        reinterpret_cast<void (*)(void*, Entity*, int)>(game_image_base() + 0x002A6520)(
++        reinterpret_cast<void (TITLE_ABI *)(void*, Entity*, int)>(game_image_base() + 0x002A6520)(
+             reinterpret_cast<void*>(entity), &result, 2);
+     } __except(EXCEPTION_EXECUTE_HANDLER) { result = {}; }
+     return result;
+diff --git i/src/world_features.cpp w/src/world_features.cpp
+index 9601f2a..5ffc832 100644
+--- i/src/world_features.cpp
++++ w/src/world_features.cpp
+@@ -106,7 +106,7 @@ void refresh() {
+             g_updated_at = GetTickCount64();
+         }
+         g_refresh_pending.store(false);
+-    })) g_refresh_pending.store(false);
++    }, false)) g_refresh_pending.store(false);
+ }
+ 
+ std::optional<WorldState> state() {

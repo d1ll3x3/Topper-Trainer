@@ -1,0 +1,20 @@
+[package]
+name = "topper-trainer"
+description = "Topper Trainer for the title, ported to PengVIn native Linux Mod ABI v1"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[build-dependencies]
+cc = { version = "1.2", features = ["parallel"] }
+
+[profile.quick]
+inherits = "release"
+lto = "off"
+incremental = true
+
+[workspace]
